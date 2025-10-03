@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""
+UAV Flight Dynamics Simulator
+A complete aeronautical project for GitHub featuring:
+- 6-DOF flight dynamics
+- Aerodynamic modeling
+- PID controllers
+- 3D visualization
+- Real-time simulation
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+import math
+from scipy.integrate import solve_ivp
+import time
+
+class StandardAtmosphere:
+    """ICAO Standard Atmosphere Model"""
+    
+    def __init__(self):
+        self.GRAVITY = 9.80665  # m/s²
+        self.R_GAS = 287.05  # J/(kg·K)
+        self.GAMMA_AIR = 1.4
+        
+    def get_properties(self, altitude):
+        """Get atmospheric properties at given altitude"""
+        if altitude <= 11000:  # Troposphere
+            T = 288.15 - 0.0065 * altitude
+            p = 101325 * (T / 288.15) ** (self.GRAVITY / (0.0065 * self.R_GAS))
+        else:  # Lower Stratosphere
+            T = 216.65
+            p = 22632.1 * math.exp(-self.GRAVITY * (altitude - 11000) / (self.R_GAS * 216.65))
+        
+        rho = p / (self.R_GAS * T)
+        a = math.sqrt(self.GAMMA_AIR * self.R_GAS * T)
+        
+        return {'density': rho, 'temperature': T, 'pressure': p, 'speed_of_sound': a}
+
+class FixedWingUAV:
+    """Fixed-wing UAV aircraft model"""
+    
+    def __init__(self):
+        # Physical parameters (small UAV)
+        self.mass = 2.0  # kg
+        self.wing_area = 0.6  # m²
+        self.wingspan = 1.8  # m
+        self.mean_chord = 0.33  # m
+        
+        # Inertia tensor [Ixx, Iyy, Izz, Ixz]
+        self.Ixx = 0.5  # kg·m²
+        self.Iyy = 0.8
+        self.Izz = 1.2
+        self.Ixz = 0.01
+        
+        # Aerodynamic coefficients
+        self.CL0 = 0.3
+        self.CLa = 5.0  # per radian
+        self.CD0 = 0.03
+        self.CDa = 0.3
+        self.Cm0 = 0.0
+        self.Cma = -2.0
+        self.CLde = 0.1  # elevator effectiveness
+        self.Cmde = -0.5
+        
+        # Control limits
+        self.elevator_limit = np.radians(25)
+        self.aileron_limit = np.radians(20)
+        self.rudder_limit = np.radians(25)
+        self.throttle_limit = 1.0
+        
+        # Propulsion
+        self.max_thrust = 25.0  # N
+        
+        self.atmosphere = StandardAtmosphere()
+    
+    def get_inertia_tensor(self):
+        """Get inertia tensor matrix"""
+        return np.array([
+            [self.Ixx, 0, -self.Ixz],
+            [0, self.Iyy, 0],
+            [-self.Ixz, 0, self.Izz]
+        ])
+    
+    def aerodynamic_coefficients(self, alpha, beta, controls):
+        """Calculate aerodynamic coefficients"""
+        elevator, aileron, rudder = controls[:3]
+        
+        # Lift coefficient
+        CL = self.CL0 + self.CLa * alpha + self.CLde * elevator
+        
+        # Drag coefficient (parabolic polar)
+        CD = self.CD0 + self.CDa * alpha**2 + 0.1 * beta**2
+        
+        # Pitching moment
+        Cm = self.Cm0 + self.Cma * alpha + self.Cmde * elevator
+        
+        # Rolling moment (simplified)
+        Cl = -0.1 * beta + 0.2 * aileron
+        
+        # Yawing moment (simplified)
+        Cn = 0.05 * beta - 0.1 * rudder
+        
+        # Side force
+        Cy = -0.1 * beta + 0.01 * rudder
+        
+        return CL, CD, Cy, Cl, Cm, Cn
+
+class FlightDynamics:
+    """6-DOF Flight Dynamics Equations"""
+    
+    def __init__(self, aircraft):
+        self.aircraft = aircraft
+        self.gravity = 9.80665
+    
+    def compute_forces_moments(self, state, controls):
+        """Compute forces and moments in body frame"""
+        # State: [u, v, w, p, q, r, phi, theta, psi, x, y, z]
+        u, v, w = state[0:3]
+        phi, theta, psi = state[6:9]
+        altitude = -state[11]  # NED to altitude
+        
+        # Air-relative parameters
+        V = math.sqrt(u**2 + v**2 + w**2)
+        alpha = math.atan2(w, u) if V > 0.1 else 0.0
+        beta = math.asin(v / V) if V > 0.1 else 0.0
+        
+        # Atmospheric properties
+        atm = self.aircraft.atmosphere.get_properties(altitude)
+        rho = atm['density']
+        qbar = 0.5 * rho * V**2  # Dynamic pressure
+        
+        # Aerodynamic coefficients
+        CL, CD, Cy, Cl, Cm, Cn = self.aircraft.aerodynamic_coefficients(
+            alpha, beta, controls
+        )
+        
+        # Aerodynamic forces (wind axes to body axes)
+        L = qbar * self.aircraft.wing_area * CL
+        D = qbar * self.aircraft.wing_area * CD
+        Fy_aero = qbar * self.aircraft.wing_area * Cy
+        
+        # Convert lift and drag to body axes
+        Fx_aero = -D * math.cos(alpha) + L * math.sin(alpha)
+        Fz_aero = -D * math.sin(alpha) - L * math.cos(alpha)
+        
+        # Aerodynamic moments
+        Mx = qbar * self.aircraft.wing_area * self.aircraft.wingspan * Cl
+        My = qbar * self.aircraft.wing_area * self.aircraft.mean_chord * Cm
+        Mz = qbar * self.aircraft.wing_area * self.aircraft.wingspan * Cn
+        
+        # Thrust forces
+        throttle = controls[3]
+        Fx_thrust = throttle * self.aircraft.max_thrust
+        Fy_thrust = 0.0
+        Fz_thrust = 0.0
+        
+        # Gravity forces (body axes)
+        g_x = -self.gravity * math.sin(theta)
+        g_y = self.gravity * math.cos(theta) * math.sin(phi)
+        g_z = self.gravity * math.cos(theta) * math.cos(phi)
+        
+        Fx_gravity = self.aircraft.mass * g_x
+        Fy_gravity = self.aircraft.mass * g_y
+        Fz_gravity = self.aircraft.mass * g_z
+        
+        # Total forces and moments
+        F_total = np.array([
+            Fx_aero + Fx_thrust + Fx_gravity,
+            Fy_aero + Fy_thrust + Fy_gravity,
+            Fz_aero + Fz_thrust + Fz_gravity
+        ])
+        
+        M_total = np.array([Mx, My, Mz])
+        
+        return F_total, M_total
+    
+    def derivatives(self, t, state, controls):
+        """Compute state derivatives for 6-DOF EOM"""
+        # Extract state components
+        u, v, w = state[0:3]
+        p, q, r = state[3:6]
+        phi, theta, psi = state[6:9]
+        
+        # Compute forces and moments
+        F, M = self.compute_forces_moments(state, controls)
+        
+        # Mass and inertia
+        m = self.aircraft.mass
+        I = self.aircraft.get_inertia_tensor()
+        I_inv = np.linalg.inv(I)
+        
+        # Force equations (Body axes)
+        u_dot = F[0]/m + r*v - q*w
+        v_dot = F[1]/m + p*w - r*u
+        w_dot = F[2]/m + q*u - p*v
+        
+        # Moment equations
+        omega = np.array([p, q, r])
+        M_cross = np.cross(omega, I @ omega)
+        omega_dot = I_inv @ (M - M_cross)
+        p_dot, q_dot, r_dot = omega_dot
+        
+        # Kinematic equations (Euler angles)
+        phi_dot = p + (q*math.sin(phi) + r*math.cos(phi)) * math.tan(theta)
+        theta_dot = q*math.cos(phi) - r*math.sin(phi)
+        psi_dot = (q*math.sin(phi) + r*math.cos(phi)) / math.cos(theta)
+        
+        # Navigation equations (NED to ECEF)
+        # Rotation matrix from body to NED
+        c_theta = math.cos(theta)
+        s_theta = math.sin(theta)
+        c_phi = math.cos(phi)
+        s_phi = math.sin(phi)
+        c_psi = math.cos(psi)
+        s_psi = math.sin(psi)
+        
+        R = np.array([
+            [c_theta*c_psi, s_phi*s_theta*c_psi - c_phi*s_psi, c_phi*s_theta*c_psi + s_phi*s_psi],
+            [c_theta*s_psi, s_phi*s_theta*s_psi + c_phi*c_psi, c_phi*s_theta*s_psi - s_phi*c_psi],
+            [-s_theta, s_phi*c_theta, c_phi*c_theta]
+        ])
+        
+        vel_body = np.array([u, v, w])
+        pos_dot = R @ vel_body
+        
+        # Combine derivatives
+        state_dot = np.zeros(12)
+        state_dot[0:3] = [u_dot, v_dot, w_dot]
+        state_dot[3:6] = [p_dot, q_dot, r_dot]
+        state_dot[6:9] = [phi_dot, theta_dot, psi_dot]
+        state_dot[9:12] = pos_dot
+        
+        return state_dot
+
+class PIDController:
+    """PID Controller for flight control"""
+    
+    def __init__(self, kp, ki, kd, dt, limits=(-1.0, 1.0)):
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.dt = dt
+        self.limits = limits
+        
+        self.integral = 0.0
+        self.previous_error = 0.0
+        self.previous_time = 0.0
+    
+    def update(self, setpoint, measurement, current_time):
+        """Update controller output"""
+        error = setpoint - measurement
+        
+        # Time delta
+        if self.previous_time == 0:
+            dt = self.dt
+        else:
+            dt = current_time - self.previous_time
+        
+        # Proportional
+        p_term = self.kp * error
+        
+        # Integral with windup protection
+        self.integral += error * dt
+        i_term = self.ki * self.integral
+        
+        # Derivative
+        if dt > 0:
+            derivative = (error - self.previous_error) / dt
+        else:
+            derivative = 0.0
+        d_term = self.kd * derivative
+        
+        # Total output
+        output = p_term + i_term + d_term
+        
+        # Apply limits
+        output = np.clip(output, self.limits[0], self.limits[1])
+        
+        # Anti-windup
+        if output in self.limits:
+            self.integral -= error * dt
+        
+        self.previous_error = error
+        self.previous_time = current_time
+        
+        return output
+
+class FlightController:
+    """Complete flight control system"""
+    
+    def __init__(self, dt=0.01):
+        self.dt = dt
+        
+        # Pitch controller (altitude hold)
+        self.pitch_pid = PIDController(2.0, 0.1, 0.5, dt, (-0.3, 0.3))
+        
+        # Roll controller (bank angle)
+        self.roll_pid = PIDController(1.5, 0.0, 0.3, dt, (-0.4, 0.4))
+        
+        # Heading controller
+        self.heading_pid = PIDController(0.8, 0.01, 0.2, dt, (-0.3, 0.3))
+        
+        # Airspeed controller
+        self.airspeed_pid = PIDController(0.5, 0.05, 0.1, dt, (0.0, 1.0))
+        
+        # Altitude controller
+        self.altitude_pid = PIDController(0.1, 0.001, 0.05, dt, (-0.2, 0.2))
+        
+        # Setpoints
+        self.altitude_setpoint = 100.0
+        self.airspeed_setpoint = 25.0
+        self.heading_setpoint = 0.0
+    
+    def update(self, t, state):
+        """Compute control inputs"""
+        # Extract state
+        u, v, w = state[0:3]
+        phi, theta, psi = state[6:9]
+        altitude = -state[11]  # Convert to altitude above sea level
+        
+        V = math.sqrt(u**2 + v**2 + w**2)
+        
+        # Altitude hold via pitch control
+        altitude_error = self.altitude_setpoint - altitude
+        pitch_command = self.altitude_pid.update(0, altitude_error, t)
+        
+        # Heading hold via roll control
+        heading_error = self.heading_setpoint - psi
+        roll_command = self.heading_pid.update(0, heading_error, t)
+        
+        # Wings level stabilization
+        roll_stabilization = self.roll_pid.update(0, phi, t)
+        
+        # Airspeed hold via throttle
+        throttle = self.airspeed_pid.update(self.airspeed_setpoint, V, t)
+        
+        # Control vector: [elevator, aileron, rudder, throttle]
+        controls = [
+            pitch_command,              # elevator
+            roll_command + roll_stabilization,  # aileron  
+            0.0,                       # rudder (simplified)
+            throttle                   # throttle
+        ]
+        
+        return controls
+
+class FlightSimulator:
+    """Main flight simulator class"""
+    
+    def __init__(self, aircraft, controller):
+        self.aircraft = aircraft
+        self.controller = controller
+        self.dynamics = FlightDynamics(aircraft)
+        self.time_history = []
+        self.state_history = []
+        self.control_history = []
+    
+    def simulate(self, initial_state, duration, dt=0.01):
+        """Run flight simulation"""
+        print("Starting flight simulation...")
+        
+        t_start = 0.0
+        t_end = duration
+        t_current = t_start
+        state_current = initial_state.copy()
+        
+        self.time_history = [t_current]
+        self.state_history = [state_current.copy()]
+        
+        # Main simulation loop
+        while t_current < t_end:
+            # Get control inputs
+            controls = self.controller.update(t_current, state_current)
+            self.control_history.append(controls)
+            
+            # Integrate one time step
+            t_span = [t_current, t_current + dt]
+            sol = solve_ivp(
+                lambda t, y: self.dynamics.derivatives(t, y, controls),
+                t_span,
+                state_current,
+                method='RK45',
+                t_eval=[t_current + dt]
+            )
+            
+            # Update state
+            state_current = sol.y[:, -1]
+            t_current += dt
+            
+            # Store results
+            self.time_history.append(t_current)
+            self.state_history.append(state_current.copy())
+            
+            # Print progress
+            if int(t_current) % 10 == 0 and int(t_current - dt) % 10 != 0:
+                altitude = -state_current[11]
+                airspeed = math.sqrt(state_current[0]**2 + state_current[1]**2 + state_current[2]**2)
+                print(f"Time: {t_current:.1f}s, Altitude: {altitude:.1f}m, Airspeed: {airspeed:.1f}m/s")
+        
+        print("Simulation completed!")
+        return np.array(self.time_history), np.array(self.state_history).T
+
+class FlightVisualizer:
+    """Flight data visualization"""
+    
+    def __init__(self):
+        self.fig = None
+        self.axs = None
+    
+    def plot_flight_data(self, time, states, controls=None):
+        """Plot comprehensive flight data"""
+        fig, axs = plt.subplots(3, 3, figsize=(15, 12))
+        
+        # Extract states
+        u, v, w = states[0:3, :]
+        p, q, r = np.degrees(states[3:6, :])  # Convert to degrees
+        phi, theta, psi = np.degrees(states[6:9, :])
+        x, y, z = states[9:12, :]
+        altitude = -z
+        
+        # Airspeed
+        V = np.sqrt(u**2 + v**2 + w**2)
+        
+        # Plot 1: Trajectory (2D)
+        axs[0,0].plot(x, y, 'b-', linewidth=2)
+        axs[0,0].set_xlabel('East Position (m)')
+        axs[0,0].set_ylabel('North Position (m)')
+        axs[0,0].set_title('Horizontal Trajectory')
+        axs[0,0].grid(True)
+        axs[0,0].axis('equal')
+        
+        # Plot 2: Altitude profile
+        axs[0,1].plot(time, altitude, 'g-', linewidth=2)
+        axs[0,1].set_xlabel('Time (s)')
+        axs[0,1].set_ylabel('Altitude (m)')
+        axs[0,1].set_title('Altitude vs Time')
+        axs[0,1].grid(True)
+        
+        # Plot 3: Airspeed
+        axs[0,2].plot(time, V, 'r-', linewidth=2)
+        axs[0,2].set_xlabel('Time (s)')
+        axs[0,2].set_ylabel('Airspeed (m/s)')
+        axs[0,2].set_title('Airspeed vs Time')
+        axs[0,2].grid(True)
+        
+        # Plot 4: Euler angles
+        axs[1,0].plot(time, phi, 'r-', label='Roll (φ)')
+        axs[1,0].plot(time, theta, 'g-', label='Pitch (θ)')
+        axs[1,0].plot(time, psi, 'b-', label='Yaw (ψ)')
+        axs[1,0].set_xlabel('Time (s)')
+        axs[1,0].set_ylabel('Angle (deg)')
+        axs[1,0].set_title('Euler Angles')
+        axs[1,0].legend()
+        axs[1,0].grid(True)
+        
+        # Plot 5: Body rates
+        axs[1,1].plot(time, p, 'r-', label='p')
+        axs[1,1].plot(time, q, 'g-', label='q')
+        axs[1,1].plot(time, r, 'b-', label='r')
+        axs[1,1].set_xlabel('Time (s)')
+        axs[1,1].set_ylabel('Angular Rate (deg/s)')
+        axs[1,1].set_title('Body Angular Rates')
+        axs[1,1].legend()
+        axs[1,1].grid(True)
+        
+        # Plot 6: Body velocities
+        axs[1,2].plot(time, u, 'r-', label='u')
+        axs[1,2].plot(time, v, 'g-', label='v')
+        axs[1,2].plot(time, w, 'b-', label='w')
+        axs[1,2].set_xlabel('Time (s)')
+        axs[1,2].set_ylabel('Velocity (m/s)')
+        axs[1,2].set_title('Body Axes Velocities')
+        axs[1,2].legend()
+        axs[1,2].grid(True)
+        
+        # Plot 7: 3D trajectory
+        ax_3d = fig.add_subplot(2, 3, 4, projection='3d')
+        ax_3d.plot(x, y, altitude, 'b-', linewidth=2)
+        ax_3d.set_xlabel('East (m)')
+        ax_3d.set_ylabel('North (m)')
+        ax_3d.set_zlabel('Altitude (m)')
+        ax_3d.set_title('3D Flight Trajectory')
+        
+        # Plot controls if available
+        if controls is not None:
+            controls = np.array(controls)
+            axs[2,0].plot(time[:-1], controls[:, 0], 'r-', label='Elevator')
+            axs[2,0].set_xlabel('Time (s)')
+            axs[2,0].set_ylabel('Deflection')
+            axs[2,0].set_title('Elevator Control')
+            axs[2,0].grid(True)
+            
+            axs[2,1].plot(time[:-1], controls[:, 1], 'g-', label='Aileron')
+            axs[2,1].set_xlabel('Time (s)')
+            axs[2,1].set_ylabel('Deflection')
+            axs[2,1].set_title('Aileron Control')
+            axs[2,1].grid(True)
+            
+            axs[2,2].plot(time[:-1], controls[:, 3], 'b-', label='Throttle')
+            axs[2,2].set_xlabel('Time (s)')
+            axs[2,2].set_ylabel('Command')
+            axs[2,2].set_title('Throttle Control')
+            axs[2,2].grid(True)
+        
+        plt.tight_layout()
+        return fig
+
+def main():
+    """Main demonstration function"""
+    print("UAV Flight Dynamics Simulator")
+    print("=" * 40)
+    
+    # Create aircraft
+    uav = FixedWingUAV()
+    print(f"Created UAV: Mass={uav.mass}kg, Wingspan={uav.wingspan}m")
+    
+    # Create flight controller
+    controller = FlightController(dt=0.01)
+    controller.altitude_setpoint = 150.0
+    controller.airspeed_setpoint = 28.0
+    controller.heading_setpoint = np.radians(45.0)  # 45 degree turn
+    
+    # Initial state: [u, v, w, p, q, r, phi, theta, psi, x, y, z]
+    # Starting at 100m altitude, 25 m/s airspeed, level flight
+    initial_state = np.array([
+        25.0, 0.0, 0.0,        # u, v, w (body velocities in m/s)
+        0.0, 0.0, 0.0,         # p, q, r (body rates in rad/s)
+        0.0, 0.0, 0.0,         # phi, theta, psi (Euler angles in rad)
+        0.0, 0.0, -100.0       # x, y, z (NED position in meters)
+    ])
+    
+    # Create and run simulator
+    simulator = FlightSimulator(uav, controller)
+    time, states = simulator.simulate(initial_state, duration=60, dt=0.01)
+    
+    # Visualize results
+    visualizer = FlightVisualizer()
+    fig = visualizer.plot_flight_data(time, states, simulator.control_history)
+    
+    # Calculate and display performance metrics
+    final_altitude = -states[11, -1]
+    final_airspeed = np.sqrt(states[0, -1]**2 + states[1, -1]**2 + states[2, -1]**2)
+    distance_traveled = np.sqrt(states[9, -1]**2 + states[10, -1]**2)
+    
+    print("\nFlight Performance Summary:")
+    print(f"Final Altitude: {final_altitude:.1f} m")
+    print(f"Final Airspeed: {final_airspeed:.1f} m/s")
+    print(f"Distance Traveled: {distance_traveled:.1f} m")
+    print(f"Flight Duration: {time[-1]:.1f} s")
+    
+    # Save results
+    plt.savefig('flight_simulation_results.png', dpi=300, bbox_inches='tight')
+    print("\nResults saved to 'flight_simulation_results.png'")
+    
+    plt.show()
+
+if __name__ == "__main__":
+    # Test the atmosphere model
+    atm = StandardAtmosphere()
+    print("Atmosphere Model Test:")
+    for alt in [0, 1000, 5000, 10000]:
+        props = atm.get_properties(alt)
+        print(f"Altitude {alt}m: density={props['density']:.3f} kg/m³")
+    
+    print("\n" + "="*50)
+    main()
